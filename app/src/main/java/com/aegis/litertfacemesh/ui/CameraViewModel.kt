@@ -1,0 +1,96 @@
+package com.aegis.litertfacemesh.ui
+
+import android.content.Context
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ViewModel
+import com.aegis.litertfacemesh.core.analyzer.DriverReadinessAnalyzer
+import com.aegis.litertfacemesh.core.driverreadiness.DriverReadinessEngine
+import com.aegis.litertfacemesh.core.driverreadiness.DriverReadinessState
+import com.aegis.litertfacemesh.core.ml.LiteRtFaceLandmarker
+import com.aegis.litertfacemesh.core.warning.ImmediateWarningDispatcher
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+
+class CameraViewModel : ViewModel() {
+
+  private val _uiState = MutableStateFlow(CameraUiState())
+  val uiState: StateFlow<CameraUiState> = _uiState
+
+  private val faceLandmarker = LiteRtFaceLandmarker(
+    modelAssetPath = "face_landmarker.task",
+  )
+
+  private val driverEngine = DriverReadinessEngine()
+
+  private val warningDispatcher = ImmediateWarningDispatcher()
+
+  private val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+
+  fun bindCamera(context: Context, lifecycleOwner: LifecycleOwner, previewView: PreviewView) {
+    val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
+    cameraProviderFuture.addListener(
+      {
+        val cameraProvider = cameraProviderFuture.get()
+
+        val preview = Preview.Builder().build().apply {
+          setSurfaceProvider(previewView.surfaceProvider)
+        }
+
+        val analysis = ImageAnalysis.Builder()
+          .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+          .build()
+
+        analysisExecutor.execute {
+          try {
+            faceLandmarker.init(context)
+            _uiState.update { it.copy(error = null) }
+          } catch (t: Throwable) {
+            val hint = "Ensure face_landmarker.task is placed in app/src/main/assets"
+            val msg = t.message ?: "Model init failed"
+            _uiState.update { it.copy(error = "$msg\n$hint") }
+          }
+        }
+
+        val analyzer = DriverReadinessAnalyzer(
+          faceLandmarker = faceLandmarker,
+          driverEngine = driverEngine,
+          onDriverState = { driverState ->
+            _uiState.update { it.copy(driverState = driverState) }
+            warningDispatcher.dispatch(context, driverState)
+          },
+        )
+
+        analysis.setAnalyzer(analysisExecutor, analyzer)
+
+        cameraProvider.unbindAll()
+        cameraProvider.bindToLifecycle(
+          lifecycleOwner,
+          androidx.camera.core.CameraSelector.DEFAULT_FRONT_CAMERA,
+          preview,
+          analysis,
+        )
+      },
+      ContextCompat.getMainExecutor(context),
+    )
+  }
+
+  override fun onCleared() {
+    super.onCleared()
+    faceLandmarker.close()
+    warningDispatcher.close()
+    analysisExecutor.shutdown()
+  }
+}
+
+data class CameraUiState(
+  val driverState: DriverReadinessState? = null,
+  val error: String? = null,
+)
